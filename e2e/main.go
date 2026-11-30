@@ -176,19 +176,15 @@ func stopHTTPSidecar(sc *httpSidecar) error {
 }
 
 // checkManualEntry: the host serves the form the example declares
-// (Kuestenlogik/Bowire#1003). Not workspace-scoped, so no session query. A
-// host before Bowire 2.11 has no ManualEntry service (404); CI installs the
-// latest released tool, so there that is a note until 2.11 is out.
+// (Kuestenlogik/Bowire#1003). Not workspace-scoped, so no session query.
+// Bowire 2.11 is the first release that serves it; a host without the
+// ManualEntry service fails here like any other missing contract (#7).
 func checkManualEntry(base string) error {
 	resp, err := http.Get(base + "/api/v1/manual-entry-forms?pageSize=200")
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		fmt.Println("manual entry: skipped, this host predates Bowire 2.11")
-		return nil
-	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("manual-entry forms answered %d", resp.StatusCode)
 	}

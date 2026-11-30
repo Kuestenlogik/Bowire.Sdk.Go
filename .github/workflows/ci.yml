@@ -66,10 +66,11 @@ jobs:
   # Both transports (#8): over stdio the host spawns the sidecar; over http
   # it runs on its own, the host POSTs to it and reads its notifications off
   # one SSE stream, and ./e2e stops it while the host is still connected.
-  # Windows runs http only until Kuestenlogik/Bowire#990 ships (2.11): over
-  # stdio the host looks for a bare `executable` in the plugin directory
-  # without PATHEXT, so `echo` misses echo.exe there (#7). An http sidecar
-  # has no executable for the host to find.
+  #
+  # Both operating systems (#7): one sidecar.json names the binary as a bare
+  # `echo` for every platform, and on Windows the build writes echo.exe. The
+  # host finds it through PATHEXT since Bowire 2.11 (Kuestenlogik/Bowire#990)
+  # instead of starting the first echo.exe on PATH (Git's).
   e2e:
     name: e2e against Bowire (${{ matrix.os }}, ${{ matrix.transport }})
     runs-on: ${{ matrix.os }}
@@ -79,6 +80,7 @@ jobs:
         include:
           - { os: ubuntu-latest, transport: stdio }
           - { os: ubuntu-latest, transport: http }
+          - { os: windows-latest, transport: stdio }
           - { os: windows-latest, transport: http }
     defaults:
       run:
@@ -108,12 +110,17 @@ jobs:
       # The zip's root has to carry sidecar.json next to the binary its
       # `executable` names — that is what marks the archive as a sidecar
       # plugin and what the host spawns.
+      # Git Bash on the Windows runners has no zip; 7-Zip ships with them.
       - name: Package the example as a sidecar zip
         if: matrix.transport == 'stdio'
         run: |
           cp examples/echo/sidecar.json stage/
-          cd stage && zip -r ../echo-go.zip . && cd ..
-          unzip -l echo-go.zip
+          cd stage
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip ../echo-go.zip . && cd .. && 7z l echo-go.zip
+          else
+            zip -r ../echo-go.zip . && cd .. && unzip -l echo-go.zip
+          fi
 
       - name: Install it as a plugin
         if: matrix.transport == 'stdio'
