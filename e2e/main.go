@@ -5,10 +5,12 @@
 //
 // `bowire discover` proves a plugin installs and answers, but the CLI has no
 // workspace, so it never sends plugin settings, and no command of it drives
-// a duplex channel. The workbench does both, behind the REST endpoints its
-// UI calls — so this goes through those: a setting declared and read back
-// per call (Kuestenlogik/Bowire#693, this repo's #4), and the example's Chat
-// method opened, sent over both ways and closed from each side (#3).
+// a duplex channel. The workbench does both, behind the endpoints its UI
+// calls — bowire.invoke.v1 (Bowire 2.14 and later) for the calls, REST for
+// the settings — so this goes through those: a setting declared and read
+// back per call (Kuestenlogik/Bowire#693, this repo's #4), and the example's
+// Chat method opened over the channel WebSocket, sent over both ways and
+// closed from each side (#3).
 //
 // stdio (the default): the plugin must already be installed into
 // --plugin-dir; the CI job does that with `bowire plugin install`, and the
@@ -28,6 +30,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -41,6 +44,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+
+	"github.com/coder/websocket"
 )
 
 const (
@@ -104,7 +109,6 @@ func run(bowire, pluginDir, workDir, transport, sidecarBinary string) error {
 	s := &session{base: wb.url, query: url.Values{
 		"workspaceId": {"e2e"},
 		"storageRoot": {storage},
-		"serverUrl":   {serverURL},
 	}.Encode()}
 	if err := checkSettings(s); err != nil {
 		return fmt.Errorf("%w (host log: %s)", err, wb.logFile)
@@ -278,6 +282,9 @@ func (wb *workbench) stop() {
 
 // --- the endpoints the UI calls ----------------------------------------------
 
+// session is one workspace in the workbench. Every call names it in the
+// query; the call itself (serverUrl included) travels in the body, the way
+// bowire.invoke.v1 takes it.
 type session struct {
 	base  string
 	query string
@@ -319,14 +326,50 @@ func (s *session) json(method, path string, body, out interface{}) (int, error) 
 	return resp.StatusCode, nil
 }
 
+// call is a bowire.invoke.v1 InvokeRequest. Proto JSON refuses null, so a
+// field with nothing to say is left out rather than sent empty.
+func call(method string, messages ...string) map[string]interface{} {
+	c := map[string]interface{}{
+		"serverUrl": serverURL, "protocol": protocol, "service": service, "method": method,
+	}
+	if len(messages) > 0 {
+		c["messages"] = messages
+	}
+	return c
+}
+
+// rpcStatus is the google.rpc.Status a failed call answers with: over
+// HTTP, as the last line of a stream and as the last frame of a channel.
+type rpcStatus struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Details []struct {
+		Reason string `json:"reason"`
+	} `json:"details"`
+}
+
+func (st rpcStatus) Error() string {
+	reasons := []string{}
+	for _, d := range st.Details {
+		if d.Reason != "" {
+			reasons = append(reasons, d.Reason)
+		}
+	}
+	return fmt.Sprintf("status %d %v: %s", st.Code, reasons, st.Message)
+}
+
+// invokeFrame is one InvokeFrame; data is the plugin's JSON as a string.
+type invokeFrame struct {
+	Index int    `json:"index"`
+	Data  string `json:"data"`
+}
+
 func (s *session) echo(message string) (string, error) {
 	var reply struct {
 		Status   string `json:"status"`
 		Response string `json:"response"`
 	}
-	if _, err := s.json("POST", "/api/invoke", map[string]interface{}{
-		"protocol": protocol, "service": service, "method": "Echo", "messages": []string{message},
-	}, &reply); err != nil {
+	if _, err := s.json("POST", "/api/v1/invoke", call("Echo", message), &reply); err != nil {
 		return "", err
 	}
 	if reply.Status != "OK" {
@@ -341,27 +384,54 @@ func (s *session) echo(message string) (string, error) {
 	return body.Echoed, nil
 }
 
-// ticks counts the frames Watch streams, read off the SSE stream the
-// workbench serves for a server-streaming call.
+// ticks counts the frames Watch streams. The transcoded server stream is
+// one JSON object per line: the trace id first, then a frame per line; a
+// clean stream simply ends, a failed one ends with a google.rpc.Status.
 func (s *session) ticks() (int, error) {
-	q := url.Values{
-		"protocol": {protocol}, "service": {service}, "method": {"Watch"}, "messages": {`["{}"]`},
-	}
-	resp, err := client.Get(s.url("/api/invoke/stream") + "&" + q.Encode())
+	b, err := json.Marshal(call("Watch", "{}"))
 	if err != nil {
 		return 0, err
 	}
-	n := 0
-	err = readSSE(resp, func(event, _ string) error {
-		switch event {
-		case "message":
-			n++
-		case "error":
-			return errors.New("the stream failed")
+	req, err := http.NewRequest("POST", s.url("/api/v1/invoke:stream"), bytes.NewReader(b))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		text, _ := io.ReadAll(resp.Body)
+		return 0, fmt.Errorf("POST /api/v1/invoke:stream -> %d: %s", resp.StatusCode, text)
+	}
+	dec := json.NewDecoder(resp.Body)
+	n, traced := 0, false
+	for {
+		var line struct {
+			TraceID string       `json:"traceId"`
+			Frame   *invokeFrame `json:"frame"`
+			rpcStatus
 		}
-		return nil
-	})
-	return n, err
+		if err := dec.Decode(&line); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return n, fmt.Errorf("the Watch stream: %w", err)
+		}
+		switch {
+		case line.Frame != nil:
+			if err := expect(line.Frame.Index == n, "Watch frame %d came as index %d", n, line.Frame.Index); err != nil {
+				return n, err
+			}
+			n++
+		case line.TraceID != "":
+			traced = true
+		default:
+			return n, fmt.Errorf("the Watch stream failed after %d frames: %w", n, line.rpcStatus)
+		}
+	}
+	return n, expect(traced, "the Watch stream named its trace")
 }
 
 func (s *session) setSetting(key string, value interface{}) error {
@@ -369,114 +439,134 @@ func (s *session) setSetting(key string, value interface{}) error {
 	return err
 }
 
-// chat is one channel as the workbench drives it: frames in over POST
-// .../send, frames out over the SSE stream at .../responses, which ends
-// with a `done` event once the sidecar says $/channel/closed.
+// chat is one channel as the workbench drives it: one WebSocket at
+// /api/v1/channel. The client opens, sends and half-closes; the server
+// confirms the open, acknowledges each send with its sequence, streams the
+// plugin's frames, reports done once the sidecar says $/channel/closed and
+// closes the socket: 1000 for OK, otherwise 4000 + the gRPC code after a
+// last google.rpc.Status frame.
 type chat struct {
-	s      *session
-	id     string
-	echoed []string
-	dones  int
-	ended  chan error
+	conn      *websocket.Conn
+	echoed    []string
+	sent      []int
+	dones     int
+	sentCount int
+	ended     chan error
+}
+
+type channelMessage struct {
+	Opened *struct {
+		ClientStreaming bool `json:"clientStreaming"`
+		ServerStreaming bool `json:"serverStreaming"`
+	} `json:"opened"`
+	Frame *invokeFrame `json:"frame"`
+	Sent  *struct {
+		Sequence int `json:"sequence"`
+	} `json:"sent"`
+	Done *struct {
+		SentCount int `json:"sentCount"`
+	} `json:"done"`
+	rpcStatus
 }
 
 func (s *session) openChat() (*chat, error) {
-	var opened struct {
-		ChannelID string `json:"channelId"`
-	}
-	if _, err := s.json("POST", "/api/channel/open", map[string]string{
-		"protocol": protocol, "service": service, "method": "Chat",
-	}, &opened); err != nil {
-		return nil, err
-	}
-	if opened.ChannelID == "" {
-		return nil, errors.New("the open named no channel")
-	}
-	c := &chat{s: s, id: opened.ChannelID, ended: make(chan error, 1)}
-	// Subscribe before sending anything: the host subscribed to the id
-	// before it opened the channel, so nothing sent from here on is lost.
-	resp, err := client.Get(s.url("/api/channel/" + c.id + "/responses"))
+	conn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(s.url("/api/v1/channel"), "http"),
+		&websocket.DialOptions{HTTPClient: client})
 	if err != nil {
 		return nil, err
 	}
-	go func() {
-		c.ended <- readSSE(resp, func(event, data string) error {
-			switch event {
-			case "message":
-				var frame struct {
-					Data string `json:"data"`
-				}
-				var body struct {
-					Echoed string `json:"echoed"`
-				}
-				if err := json.Unmarshal([]byte(data), &frame); err != nil {
-					return err
-				}
-				if err := json.Unmarshal([]byte(frame.Data), &body); err != nil {
-					return err
-				}
-				c.echoed = append(c.echoed, body.Echoed)
-			case "done":
-				c.dones++
-			}
-			return nil
-		})
-	}()
+	c := &chat{conn: conn, ended: make(chan error, 1)}
+	open := map[string]interface{}{"open": map[string]interface{}{"call": call("Chat"), "methodType": "Duplex"}}
+	if err := c.write(open); err != nil {
+		return nil, err
+	}
+	// The answer to the open is the handshake: once it is here the plugin
+	// channel exists and every frame it sends comes over this socket.
+	first, err := c.read()
+	if err != nil {
+		return nil, err
+	}
+	if first.Opened == nil {
+		return nil, fmt.Errorf("the channel did not open: %w", first.rpcStatus)
+	}
+	if err := expect(first.Opened.ClientStreaming && first.Opened.ServerStreaming,
+		"Chat opened as duplex, got %+v", *first.Opened); err != nil {
+		return nil, err
+	}
+	go func() { c.ended <- c.pump() }()
 	return c, nil
 }
 
-// send returns whether the host took the frame (2xx) and, if so, whether
-// the sidecar accepted it.
-func (c *chat) send(message string) (bool, error) {
-	var reply struct {
-		Sent bool `json:"sent"`
-	}
-	status, err := c.s.json("POST", "/api/channel/"+c.id+"/send", map[string]string{"message": message}, &reply)
-	if status/100 == 4 || status/100 == 5 {
-		return false, nil
-	}
+func (c *chat) write(message interface{}) error {
+	b, err := json.Marshal(message)
 	if err != nil {
-		return false, err
+		return err
 	}
-	return reply.Sent, nil
+	return c.conn.Write(context.Background(), websocket.MessageText, b)
+}
+
+func (c *chat) read() (channelMessage, error) {
+	var m channelMessage
+	_, b, err := c.conn.Read(context.Background())
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return m, fmt.Errorf("channel message %s: %w", b, err)
+	}
+	return m, nil
+}
+
+// pump reads the server's messages until it closes the socket, and returns
+// nil only for a close with 1000 that no google.rpc.Status preceded.
+func (c *chat) pump() error {
+	var failed error
+	for {
+		m, err := c.read()
+		if err != nil {
+			code := websocket.CloseStatus(err)
+			switch {
+			case code == -1:
+				return err
+			case failed != nil:
+				return fmt.Errorf("the channel closed with %d: %w", code, failed)
+			default:
+				return expect(code == websocket.StatusNormalClosure, "the channel closed with %d, want 1000", code)
+			}
+		}
+		switch {
+		case m.Frame != nil:
+			var body struct {
+				Echoed string `json:"echoed"`
+			}
+			if err := json.Unmarshal([]byte(m.Frame.Data), &body); err != nil {
+				return fmt.Errorf("frame %q: %w", m.Frame.Data, err)
+			}
+			c.echoed = append(c.echoed, body.Echoed)
+		case m.Sent != nil:
+			c.sent = append(c.sent, m.Sent.Sequence)
+		case m.Done != nil:
+			c.dones++
+			c.sentCount = m.Done.SentCount
+		case m.Opened != nil:
+			return errors.New("the channel opened twice")
+		default:
+			failed = m.rpcStatus
+		}
+	}
+}
+
+func (c *chat) send(message string) error {
+	return c.write(map[string]string{"send": message})
 }
 
 func (c *chat) close() error {
-	_, err := c.s.json("POST", "/api/channel/"+c.id+"/close", map[string]string{}, nil)
-	return err
+	return c.write(map[string]bool{"close": true})
 }
 
-// done waits for the host to end the response stream — the signal that the
+// done waits for the server to close the socket: the signal that the
 // channel is closed on both sides.
 func (c *chat) done() error { return <-c.ended }
-
-// readSSE reads a Server-Sent-Events response until the server ends it.
-func readSSE(resp *http.Response, onEvent func(event, data string) error) error {
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("SSE %s -> %d", resp.Request.URL.Path, resp.StatusCode)
-	}
-	lines := bufio.NewScanner(resp.Body)
-	lines.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	event, data := "message", []string{}
-	for lines.Scan() {
-		line := strings.TrimRight(lines.Text(), "\r")
-		switch {
-		case line == "":
-			if len(data) > 0 {
-				if err := onEvent(event, strings.Join(data, "\n")); err != nil {
-					return err
-				}
-			}
-			event, data = "message", data[:0]
-		case strings.HasPrefix(line, "event:"):
-			event = strings.TrimSpace(line[6:])
-		case strings.HasPrefix(line, "data:"):
-			data = append(data, strings.TrimPrefix(line[5:], " "))
-		}
-	}
-	return lines.Err()
-}
 
 // --- the checks ----------------------------------------------------------------
 
@@ -587,11 +677,7 @@ func checkChannels(s *session) (err error) {
 		return err
 	}
 	for _, text := range []string{"hello", "again"} {
-		sent, err := byHost.send(text)
-		if err != nil {
-			return err
-		}
-		if err := expect(sent, "the sidecar accepted %q", text); err != nil {
+		if err := byHost.send(text); err != nil {
 			return err
 		}
 	}
@@ -599,6 +685,10 @@ func checkChannels(s *session) (err error) {
 		return err
 	}
 	if err := byHost.done(); err != nil {
+		return err
+	}
+	if err := expect(fmt.Sprint(byHost.sent) == "[1 2]" && byHost.sentCount == 2,
+		"the sidecar accepted both frames in order: acks %v, sentCount %d", byHost.sent, byHost.sentCount); err != nil {
 		return err
 	}
 	if err := expect(strings.Join(byHost.echoed, ",") == "HELLO,AGAIN",
@@ -614,13 +704,19 @@ func checkChannels(s *session) (err error) {
 	if err != nil {
 		return err
 	}
-	if _, err := byPlugin.send("ping"); err != nil {
+	if err := byPlugin.send("ping"); err != nil {
 		return err
 	}
-	if _, err := byPlugin.send(`{"close":true}`); err != nil {
+	if err := byPlugin.send(`{"close":true}`); err != nil {
 		return err
 	}
 	if err := byPlugin.done(); err != nil {
+		return err
+	}
+	// The ack of the closing frame races the plugin's $/channel/closed, so
+	// only the first ack is certain; done counts what the sidecar took.
+	if err := expect(len(byPlugin.sent) > 0 && byPlugin.sent[0] == 1 && byPlugin.sentCount >= 1,
+		"the sidecar accepted the frames: acks %v, sentCount %d", byPlugin.sent, byPlugin.sentCount); err != nil {
 		return err
 	}
 	if err := expect(strings.Join(byPlugin.echoed, ",") == "PING",
@@ -630,11 +726,8 @@ func checkChannels(s *session) (err error) {
 	if err := expect(byPlugin.dones == 1, "closed from the plugin: the stream ended once, got %d", byPlugin.dones); err != nil {
 		return err
 	}
-	late, err := byPlugin.send("anyone?")
-	if err != nil {
-		return err
-	}
-	if err := expect(!late, "a send after the plugin closed is refused"); err != nil {
+	// The server closed the socket after done, so the call is over.
+	if err := expect(byPlugin.send("anyone?") != nil, "a send after the plugin closed is refused"); err != nil {
 		return err
 	}
 	fmt.Println("channels: closed from the plugin, a later send refused")

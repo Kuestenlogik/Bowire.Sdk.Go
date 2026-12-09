@@ -138,7 +138,8 @@ jobs:
       # The CLI has no workspace, so it never sends plugin settings (#4), and
       # no command of it drives a duplex channel (#3). The workbench does
       # both: ./e2e starts it headless and goes through the endpoints its UI
-      # uses. For http it first starts the sidecar, installs a manifest that
+      # uses -- bowire.invoke.v1 and the channel WebSocket, Bowire 2.14 or
+      # later. For http it first starts the sidecar, installs a manifest that
       # points at it and discovers through the CLI.
       - name: Through the workbench
         run: >-

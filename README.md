@@ -257,8 +257,11 @@ svc := plugin.NewServiceInfo("Demo").WithMethods(
 CI installs the published Bowire CLI, installs the example as a sidecar
 plugin and asks it to discover. Then [`e2e`](e2e/main.go) starts the
 workbench headless and goes through the endpoints its UI calls: the
-settings are declared and their values reach each call, and the example's
-`Chat` method is opened, sent over both ways and closed from each side.
+settings are declared and their values reach each call made through
+`bowire.invoke.v1` (`POST /api/v1/invoke`, `POST /api/v1/invoke:stream`),
+and the example's `Chat` method is opened over the channel WebSocket at
+`/api/v1/channel`, sent over both ways and closed from each side. These
+routes need Bowire 2.14 or later.
 
 ```bash
 go run ./e2e --bowire bowire --plugin-dir <dir with the example installed> --work-dir <scratch dir>
