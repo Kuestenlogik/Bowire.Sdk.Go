@@ -280,6 +280,11 @@ go run ./e2e --transport http --sidecar ./echo --bowire bowire --plugin-dir <emp
 
 CI runs stdio on Linux and http on Linux and Windows.
 
+CI runs these checks on every push and pull request, after every Bowire
+release (Bowire's release workflow sends `bowire-released` to repos tagged
+`bowire-cascade`) and every Monday, so a host change that breaks the
+sidecar contract shows up without a change here.
+
 ## Related
 
 - [Bowire (host)](https://github.com/Kuestenlogik/Bowire)
